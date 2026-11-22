@@ -1,0 +1,18 @@
+{
+  "name": "hue-md-obsidian",
+  "version": "0.2.6",
+  "private": true,
+  "description": "Readable-raw Markdown extras: colored spans, diff spans, key caps, progress bars, multi-state tasks and drawn callout boxes, single or side by side.",
+  "author": "spingras",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs"
+  },
+  "dependencies": {
+    "markdown-it": "14.1.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.24.2"
+  }
+}
