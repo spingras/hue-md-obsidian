@@ -24,6 +24,7 @@ import {
   parseLabel,
   parseTop,
   stripSide,
+  stripInterior,
   styleClasses,
   BOX_TOP,
   BOX_BOTTOM,
@@ -34,6 +35,9 @@ import {
   KEY_NAMES,
   KEY_SYMBOLS,
   isValidKeycap,
+  keyParts,
+  boxLabel,
+  ALERTS,
   progressColor,
   matchProgressBar
 } from './core.js'
@@ -122,19 +126,35 @@ function closeOf (state, openPos) {
 
 // ---------------------------------------------------------------- inline color spans
 
-function spanHead (src, pos, posMax) {
+// "{spec: " at pos: the spec text and where the content starts, or null.
+// The spec ends at the first colon within maxLen characters and holds no newline or brace.
+function braceHead (src, pos, posMax, maxLen) {
   if (src.charCodeAt(pos) !== 0x7B /* { */) return null
-  const limit = Math.min(posMax, pos + 2 + MAX_SPEC_LEN)
+  const limit = Math.min(posMax, pos + maxLen)
   let colon = pos + 1
   while (colon < limit && src.charCodeAt(colon) !== 0x3A /* : */) colon++
   if (colon >= limit) return null
   const specText = src.slice(pos + 1, colon)
   if (/[\n{}]/.test(specText)) return null
-  const style = parseSpec(specText)
-  if (!style) return null
   let contentStart = colon + 1
   while (contentStart < posMax && src.charCodeAt(contentStart) === 0x20) contentStart++
-  return { specText, style, contentStart }
+  return { specText, contentStart }
+}
+
+function spanHead (src, pos, posMax) {
+  const head = braceHead(src, pos, posMax, 2 + MAX_SPEC_LEN)
+  const style = head && parseSpec(head.specText)
+  return style ? { ...head, style } : null
+}
+
+// After the open token: tokenize the content between contentStart and close, then push the close token.
+function wrapInline (state, open, contentStart, close, closeType) {
+  const oldMax = state.posMax
+  state.pos = contentStart
+  state.posMax = close
+  state.md.inline.tokenize(state)
+  state.posMax = oldMax
+  state.push(closeType, open.tag, -1).markup = '}'
 }
 
 let inlineMdTrue = null
@@ -142,16 +162,7 @@ let inlineMdFalse = null
 
 // Every span in a piece of inline source text: [{ open, contentStart, close, style }].
 export function findSpans (src, { html = true } = {}) {
-  if (!src.includes('{')) return []
-  const m = html
-    ? (inlineMdTrue ||= new MarkdownIt({ html: true }).use(hue))
-    : (inlineMdFalse ||= new MarkdownIt({ html: false }).use(hue))
-  const tokens = m.parseInline(src, {})
-  const spans = []
-  for (const ch of tokens[0]?.children || []) {
-    if (ch.type === 'hue_open' && ch.meta?.span) spans.push(ch.meta.span)
-  }
-  return spans
+  return findInlineHue(src, { html }).spans
 }
 
 // Every inline Hue construct (color spans, diff spans, keycaps) in inline source text.
@@ -187,14 +198,7 @@ function hueInline (opts) {
       open.markup = '{' + specText + ':'
       open.meta = { style, span: { open: pos, contentStart, close, style } }
 
-      const oldMax = state.posMax
-      state.pos = contentStart
-      state.posMax = close
-      state.md.inline.tokenize(state)
-      state.posMax = oldMax
-
-      const shut = state.push('hue_close', 'span', -1)
-      shut.markup = '}'
+      wrapInline(state, open, contentStart, close, 'hue_close')
     }
     state.pos = close + 1
     return true
@@ -204,18 +208,10 @@ function hueInline (opts) {
 // ---------------------------------------------------------------- v0.2: inline diff spans ({+: ...}, {-: ...})
 
 function diffHead (src, pos, posMax) {
-  if (src.charCodeAt(pos) !== 0x7B /* { */) return null
-  const limit = Math.min(posMax, pos + 10)
-  let colon = pos + 1
-  while (colon < limit && src.charCodeAt(colon) !== 0x3A /* : */) colon++
-  if (colon >= limit) return null
-  const specText = src.slice(pos + 1, colon)
-  if (/[\n{}]/.test(specText)) return null
-  const trimmed = specText.trim()
+  const head = braceHead(src, pos, posMax, 10)
+  const trimmed = head && head.specText.trim()
   if (trimmed !== '+' && trimmed !== '-') return null
-  let contentStart = colon + 1
-  while (contentStart < posMax && src.charCodeAt(contentStart) === 0x20) contentStart++
-  return { kind: trimmed === '+' ? 'add' : 'del', specText, contentStart }
+  return { ...head, kind: trimmed === '+' ? 'add' : 'del' }
 }
 
 function hueDiffRule (opts) {
@@ -239,14 +235,7 @@ function hueDiffRule (opts) {
       open.markup = `{${specText}:`
       open.meta = { kind, diff: { open: pos, contentStart, close, kind } }
 
-      const oldMax = state.posMax
-      state.pos = contentStart
-      state.posMax = close
-      state.md.inline.tokenize(state)
-      state.posMax = oldMax
-
-      const shut = state.push('hue_diff_close', tag, -1)
-      shut.markup = '}'
+      wrapInline(state, open, contentStart, close, 'hue_diff_close')
     }
     state.pos = close + 1
     return true
@@ -310,6 +299,7 @@ function hueProgressRule (opts) {
     tok.attrs = [
       ['class', `hue-progress hue-progress-${hit.color}`],
       ['role', 'progressbar'],
+      ['aria-label', 'Progress'],
       ['aria-valuenow', String(hit.pct)],
       ['aria-valuemin', '0'],
       ['aria-valuemax', '100']
@@ -348,7 +338,8 @@ function hueTaskRule (opts) {
       const boxToken = new state.Token('hue_task_box', 'span', 0)
       boxToken.attrs = [
         ['class', `hue-task-box hue-task-box-${info.name}`],
-        ['aria-hidden', 'true']
+        ['role', 'img'],
+        ['aria-label', info.label]
       ]
       if (opts.inlineStyles) {
         const p = COLORS[info.color].light
@@ -405,47 +396,46 @@ function parseInterior (state, lines, firstLine) {
   }
 }
 
+// Box tokens: open, optional title, the parsed interior, close.
+function pushBox (state, opts, top, inner, startLine, endLine) {
+  const { style, title, corners } = top
+  const open = state.push('hue_box_open', 'div', 1)
+  open.attrs = styleAttrs(style, opts, 'box')
+  open.attrs.push(['role', 'note'])
+  open.block = true
+  open.map = [startLine, endLine]
+  open.meta = { style, title, corners }
+
+  if (title) {
+    const t = state.push('hue_box_title_open', 'div', 1)
+    t.attrs = [['class', 'hue-box-title']]
+    const il = state.push('inline', '', 0)
+    il.content = title
+    il.map = [startLine, startLine + 1]
+    il.children = []
+    state.push('hue_box_title_close', 'div', -1)
+  }
+
+  parseInterior(state, inner, startLine + 1)
+  state.push('hue_box_close', 'div', -1).block = true
+}
+
 function hueSplitBox (opts) {
   return function hue_split_box (state, startLine, endLine, silent) {
     if (state.sCount[startLine] - state.blkIndent >= 4) return false
     const baseIndent = state.tShift[startLine]
     const first = lineText(state, startLine)
-    const starts = findBoxColumnStarts(first)
-    if (starts.length < 2) return false
+    if (findBoxColumnStarts(first).length < 2) return false
 
-    const cols = []
-    for (let k = 0; k < starts.length; k++) {
-      const seg = first.slice(starts[k], starts[k + 1]).trimEnd()
-      const top = parseTop(seg)
-      if (!top) return false
-      cols.push({ top, inner: [], closed: false })
-    }
-
-    let endIdx = -1
-    for (let line = startLine + 1; line < endLine; line++) {
-      const text = rawLineWithIndent(state, line, baseIndent)
-      for (let k = 0; k < starts.length; k++) {
-        const seg = (k < starts.length - 1 ? text.slice(starts[k], starts[k + 1]) : text.slice(starts[k])).trimEnd()
-        if (cols[k].closed) {
-          if (seg.trim() !== '') return false
-        } else if (BOX_BOTTOM.test(seg)) {
-          cols[k].closed = true
-        } else if (BOX_SIDE.test(seg)) {
-          cols[k].inner.push(stripSide(seg))
-        } else {
-          return false
-        }
-      }
-      if (cols.every((c) => c.closed)) {
-        endIdx = line
-        break
-      }
-    }
-
-    if (endIdx === -1) return false
+    const split = parseSplitBoxes((i) => {
+      if (i === 0) return first
+      const line = startLine + i
+      return line < endLine ? rawLineWithIndent(state, line, baseIndent) : undefined
+    })
+    if (!split) return false
     if (silent) return true
 
-    const lineCount = endIdx - startLine + 1
+    const { cols, lineCount } = split
     const wrapOpen = state.push('hue_columns_open', 'div', 1)
     wrapOpen.attrs = [['class', `hue-columns hue-columns-${cols.length}`]]
     if (opts.inlineStyles) {
@@ -455,28 +445,7 @@ function hueSplitBox (opts) {
     wrapOpen.map = [startLine, startLine + lineCount]
     wrapOpen.meta = { columns: cols.length }
 
-    for (const col of cols) {
-      const { style, title, corners } = col.top
-      const open = state.push('hue_box_open', 'div', 1)
-      open.attrs = styleAttrs(style, opts, 'box')
-      open.attrs.push(['role', 'note'])
-      open.block = true
-      open.map = [startLine, startLine + lineCount]
-      open.meta = { style, title, corners }
-
-      if (title) {
-        const t = state.push('hue_box_title_open', 'div', 1)
-        t.attrs = [['class', 'hue-box-title']]
-        const il = state.push('inline', '', 0)
-        il.content = title
-        il.map = [startLine, startLine + 1]
-        il.children = []
-        state.push('hue_box_title_close', 'div', -1)
-      }
-
-      parseInterior(state, col.inner, startLine + 1)
-      state.push('hue_box_close', 'div', -1).block = true
-    }
+    for (const col of cols) pushBox(state, opts, col.top, col.inner, startLine, startLine + lineCount)
 
     state.push('hue_columns_close', 'div', -1).block = true
     state.line = startLine + lineCount
@@ -497,38 +466,53 @@ function hueBox (opts) {
       const text = lineText(state, line)
       if (BOX_BOTTOM.test(text)) { closed = true; break }
       if (!BOX_SIDE.test(text)) return false
-      inner.push(stripSide(text))
+      inner.push(text)
     }
     if (!closed) return false
     if (silent) return true
 
-    const { style, title, corners } = top
-    const open = state.push('hue_box_open', 'div', 1)
-    open.attrs = styleAttrs(style, opts, 'box')
-    open.attrs.push(['role', 'note'])
-    open.block = true
-    open.map = [startLine, line + 1]
-    open.meta = { style, title, corners }
-
-    if (title) {
-      const t = state.push('hue_box_title_open', 'div', 1)
-      t.attrs = [['class', 'hue-box-title']]
-      const il = state.push('inline', '', 0)
-      il.content = title
-      il.map = [startLine, startLine + 1]
-      il.children = []
-      state.push('hue_box_title_close', 'div', -1)
-    }
-
-    parseInterior(state, inner, startLine + 1)
-
-    state.push('hue_box_close', 'div', -1).block = true
+    pushBox(state, opts, top, stripInterior(inner), startLine, line + 1)
     state.line = line + 1
     return true
   }
 }
 
+// Box interiors show each line on its own line (CSS `white-space: pre-line`).
+// - With inline styles there is no stylesheet, so box paragraphs get the rule inline.
+// - A line break inside a box renders as a bare <br>: "<br>\n" would show an extra
+//   empty line under pre-line. This covers hard breaks and, with `breaks: true`, soft breaks.
+// Each box also gets an accessible name (aria-label): its title as plain text,
+// or its kind ("Tip") when it has no title, so the type does not rest on color alone.
+function hueBoxLines (opts) {
+  return function hue_box_lines (state) {
+    let depth = 0
+    state.tokens.forEach((t, i) => {
+      if (t.type === 'hue_box_open') {
+        depth++
+        const title = state.tokens[i + 1]?.type === 'hue_box_title_open' ? plainText(state.tokens[i + 2]?.children) : ''
+        const label = boxLabel(t.meta.style, title)
+        if (label) t.attrSet('aria-label', label)
+      } else if (t.type === 'hue_box_close') depth--
+      else if (depth > 0 && t.type === 'paragraph_open' && opts.inlineStyles) t.attrSet('style', 'white-space:pre-line')
+      else if (depth > 0 && t.type === 'inline' && t.children) {
+        for (const c of t.children) {
+          if (c.type === 'hardbreak' || c.type === 'softbreak') c.meta = { ...(c.meta || {}), hueBox: true }
+        }
+      }
+    })
+  }
+}
+
+// The text a reader sees in inline tokens, without markup.
+function plainText (children = []) {
+  return children.map((c) => (c.children ? plainText(c.children) : ['text', 'code_inline', 'hue_kbd', 'hue_progress', 'softbreak', 'hardbreak'].includes(c.type) ? (c.type.endsWith('break') ? ' ' : c.content) : '')).join('')
+}
+
 // ---------------------------------------------------------------- css
+
+// Inner keys of a key combination take the look of the outer key cap.
+// Plain properties, not `all: unset`, so the IE11 engine of the Notepad++ preview applies them.
+const KEY_RESET = 'font:inherit;color:inherit;background:none;border:0;border-radius:0;padding:0;margin:0;box-shadow:none'
 
 export function css ({ prefix = '' } = {}) {
   const vars = (mode) => Object.entries(COLORS)
@@ -575,6 +559,7 @@ ${prefix}.hue-task-box-done { border-color: var(--hue-green); color: var(--hue-g
 ${prefix}.hue-columns { display: -ms-flexbox; display: flex; -ms-flex-wrap: nowrap; flex-wrap: nowrap; margin: 1em 0; align-items: stretch; }
 ${prefix}.hue-columns > .hue-box { -ms-flex: 1 1 0px; flex: 1 1 0px; margin: 0; box-sizing: border-box; }
 ${prefix}.hue-columns > .hue-box + .hue-box { margin-left: 16px; }
+${prefix}.hue-kbd > .hue-key { ${KEY_RESET.replace(/;/g, '; ').replace(/:/g, ': ')}; }
 ${prefix}.hue-kbd { display: inline-block; padding: 0.1em 0.42em; font-size: 0.84em; line-height: 1.2; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--hue-text); background: var(--hue-neutral-bg); border: 1px solid var(--hue-gray); border-bottom-width: 2px; border-radius: 4px; }
 ${prefix}.hue-progress { display: inline-flex; align-items: center; gap: 0.45em; vertical-align: middle; font-variant-numeric: tabular-nums; }
 ${prefix}.hue-progress-track { display: inline-block; width: 5.5em; height: 0.55em; background: var(--hue-neutral-bg); border-radius: 999px; overflow: hidden; border: 1px solid color-mix(in srgb, var(--hue-gray) 35%, transparent); }
@@ -586,6 +571,13 @@ ${prefix}.hue-progress-red .hue-progress-fill { background: var(--hue-red); }
 ${prefix}.hue-progress-label { font-size: 0.85em; font-weight: 600; color: var(--hue-text); }
 ${prefix}ins.hue-diff-add { color: var(--hue-green); background: var(--hue-green-bg); text-decoration: none; padding: 0 0.22em; border-radius: 3px; }
 ${prefix}del.hue-diff-del { color: var(--hue-red); background: var(--hue-red-bg); text-decoration: line-through; padding: 0 0.22em; border-radius: 3px; }
+/* Forced colors (Windows contrast themes) drop backgrounds and tints: keep boxes, bars and added text visible. */
+@media (forced-colors: active) {
+  ${prefix}.hue-box { border: 1px solid CanvasText; border-left-width: 4px; }
+  ${prefix}.hue-progress-track { border: 1px solid CanvasText; }
+  ${prefix}.hue-progress-fill { forced-color-adjust: none; background: Highlight; }
+  ${prefix}ins.hue-diff-add { text-decoration: underline; }
+}
 `
 }
 
@@ -607,6 +599,19 @@ export default function hue (md, options = {}) {
   })
 
   md.core.ruler.after('inline', 'hue_tasks', hueTaskRule(opts))
+  md.core.ruler.after('hue_tasks', 'hue_box_lines', hueBoxLines(opts))
+
+  const br = (o) => (o.xhtmlOut ? '<br />' : '<br>')
+  const hardbreak = md.renderer.rules.hardbreak
+  md.renderer.rules.hardbreak = (tokens, idx, o, env, self) => {
+    if (tokens[idx].meta?.hueBox) return br(o)
+    return hardbreak ? hardbreak(tokens, idx, o, env, self) : br(o) + '\n'
+  }
+  const softbreak = md.renderer.rules.softbreak
+  md.renderer.rules.softbreak = (tokens, idx, o, env, self) => {
+    if (tokens[idx].meta?.hueBox && o.breaks) return br(o)
+    return softbreak ? softbreak(tokens, idx, o, env, self) : (o.breaks ? br(o) + '\n' : '\n')
+  }
 
   md.renderer.rules.hue_task_box = (tokens, idx, o, env, self) => {
     const t = tokens[idx]
@@ -615,7 +620,12 @@ export default function hue (md, options = {}) {
 
   md.renderer.rules.hue_kbd = (tokens, idx, o, env, self) => {
     const t = tokens[idx]
-    return `<kbd${self.renderAttrs(t)}>${md.utils.escapeHtml(t.content)}</kbd>`
+    const parts = keyParts(t.content) || [t.content]
+    if (parts.length === 1) return `<kbd${self.renderAttrs(t)}>${md.utils.escapeHtml(t.content)}</kbd>`
+    // A key combination: one <kbd> per key inside the outer one, as the HTML spec describes.
+    // The inner keys carry no look of their own, so the key cap looks the same.
+    const inner = opts.inlineStyles ? ` class="hue-key" style="${KEY_RESET}"` : ' class="hue-key"'
+    return `<kbd${self.renderAttrs(t)}>${parts.map((p) => `<kbd${inner}>${md.utils.escapeHtml(p)}</kbd>`).join('+')}</kbd>`
   }
 
   md.renderer.rules.hue_progress = (tokens, idx, o, env, self) => {
@@ -628,7 +638,7 @@ export default function hue (md, options = {}) {
       ? 'display:inline-block;width:5.5em;height:0.55em;background:#f2f4f7;border-radius:999px;overflow:hidden'
       : ''
     const trackAttr = trackStyle ? ` style="${trackStyle}"` : ''
-    return `<span${self.renderAttrs(t)}><span class="hue-progress-track"${trackAttr}><span class="hue-progress-fill" style="${fillStyle}"></span></span><span class="hue-progress-label">${pct}%</span></span>`
+    return `<span${self.renderAttrs(t)}><span class="hue-progress-track" aria-hidden="true"${trackAttr}><span class="hue-progress-fill" style="${fillStyle}"></span></span><span class="hue-progress-label">${pct}%</span></span>`
   }
 
   if (opts.fence) {
@@ -650,6 +660,7 @@ export {
   parseLabel,
   parseTop,
   stripSide,
+  stripInterior,
   BOX_TOP,
   BOX_BOTTOM,
   BOX_SIDE,
@@ -659,6 +670,9 @@ export {
   KEY_NAMES,
   KEY_SYMBOLS,
   isValidKeycap,
+  keyParts,
+  boxLabel,
+  ALERTS,
   progressColor,
   matchProgressBar
 }
