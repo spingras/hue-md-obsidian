@@ -20,7 +20,7 @@ By hand: download `main.js`, `manifest.json` and `styles.css` from the [latest r
 
 ## Source, issues and changes
 
-This repository is generated from [spingras/hue-md](https://github.com/spingras/hue-md) (`packages/obsidian-hue`) on every Hue MD release; this is version 0.2.7. Please open issues and pull requests there: changes made here are overwritten by the next release.
+This repository is generated from [spingras/hue-md](https://github.com/spingras/hue-md) (`packages/obsidian-hue`) on every Hue MD release; this is version 0.2.8. Please open issues and pull requests there: changes made here are overwritten by the next release.
 
 `npm install` and `npm run build` rebuild `main.js`, `manifest.json` and `styles.css` from `src/` and `hue/`.
 
